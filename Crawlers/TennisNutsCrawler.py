@@ -100,6 +100,17 @@ def requestWithRetry(session, method, url, **kwargs):
             response = session.request(method, url, proxies=proxyDict, **kwargs)
             response.raise_for_status()
             return response
+        except requests.exceptions.HTTPError as e:
+            # 5xx is almost always transient load-balancer/origin flakiness from the
+            # target site itself, not something retrying through another proxy fixes
+            # by avoiding the dead proxy - but it's still worth retrying rather than
+            # killing the whole crawl. 4xx means the request itself is wrong (bad
+            # URL, broken selector upstream), so fail fast instead of burning retries.
+            if e.response is None or e.response.status_code < 500:
+                raise
+            last_exception = e
+            print(f"  proxy request failed ({type(e).__name__}: {e.response.status_code}), retrying ({attempt + 1}/{maxAttempts})...")
+            time.sleep(1)
         except (requests.exceptions.ProxyError, requests.exceptions.ConnectionError,
                 requests.exceptions.Timeout) as e:
             last_exception = e

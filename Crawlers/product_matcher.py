@@ -53,15 +53,28 @@ VERSION_PATTERN = re.compile(r'\bv\s?\d+(?:\.\d+)?\b|\bgen\s?\d+\b')
 # different spelling the word group wouldn't catch.
 BUNDLE_MULTIPLIER_PATTERN = re.compile(r'\bx\d+\b')
 
+# Racket head sizes (sq in) - a bare name with no size at all is the line's
+# flagship/default model, which is a different, specific racket from an
+# explicitly larger/smaller head-size variant (e.g. "Pure Drive" vs "Pure
+# Drive 107 Tennis Racket" - confirmed as distinct products in production
+# data, not just a wording difference). Unlike VERSION_PATTERN below, this
+# disqualifies even when only one side has a marker, since the common case
+# is exactly that: one source omits the flagship's size, the other states a
+# non-flagship size explicitly.
+HEAD_SIZE_PATTERN = re.compile(r'\b(8[5-9]|9[0-9]|1[0-2][0-9]|13[0-7])\b')
+
+
+def tokenize(name):
+    # Keeps alphanumerics only, so a "+" (the Plus variant, written "Pure
+    # Aero +" rather than "Pure Aero Plus" by some sources) would otherwise
+    # vanish entirely rather than contributing a 'plus' token - silently
+    # defeating the {'plus'} variant-word check below for every source that
+    # spells it this way.
+    return set(re.findall(r'[a-z0-9.]+', name.lower().replace('+', ' plus ')))
+
 
 def isDisqualified(nameA, nameB):
-    # The tokenizer only keeps alphanumerics, so a "+" (the Plus variant,
-    # written "Pure Aero +" rather than "Pure Aero Plus" by some sources)
-    # would otherwise vanish entirely rather than contributing a 'plus' token
-    # - silently defeating the {'plus'} variant-word check above for every
-    # source that spells it this way.
-    tokensA = set(re.findall(r'[a-z0-9.]+', nameA.lower().replace('+', ' plus ')))
-    tokensB = set(re.findall(r'[a-z0-9.]+', nameB.lower().replace('+', ' plus ')))
+    tokensA, tokensB = tokenize(nameA), tokenize(nameB)
 
     for group in VARIANT_WORD_GROUPS:
         if bool(tokensA & group) != bool(tokensB & group):
@@ -75,6 +88,11 @@ def isDisqualified(nameA, nameB):
     hasBundleA = bool(BUNDLE_MULTIPLIER_PATTERN.search(nameA.lower()))
     hasBundleB = bool(BUNDLE_MULTIPLIER_PATTERN.search(nameB.lower()))
     if hasBundleA != hasBundleB:
+        return True
+
+    sizesA = set(HEAD_SIZE_PATTERN.findall(nameA))
+    sizesB = set(HEAD_SIZE_PATTERN.findall(nameB))
+    if sizesA != sizesB:
         return True
 
     return False
@@ -102,15 +120,29 @@ def bestMatchesBetween(rowsA, rowsB):
     # disqualified candidates are excluded before picking the best, not just
     # filtered after, so a real match sitting right there isn't shadowed by a
     # disqualified candidate that token_set_ratio happened to score higher.
+    #
+    # token_set_ratio scores a short name as a *perfect* 100 against any
+    # longer name that fully contains its words, regardless of how many extra
+    # words the longer one adds - so a generic name (e.g. "Pure Drive") often
+    # ties at 100 against several genuinely different siblings (e.g. "Pure
+    # Drive Tennis Racket" and "Pure Drive 107 Tennis Racket" alike). Ties are
+    # broken by preferring the candidate with the fewest unexplained extra
+    # words (smallest symmetric token difference) rather than leaving it to
+    # max()'s arbitrary first-match behaviour, which was silently picking the
+    # wrong sibling and starving out real matches - confirmed against
+    # production data (e.g. "Pure Drive Tennis Racket" <-> "Pure Drive" was
+    # failing to match because of this).
     best = {}
     for a in rowsA:
         candidates = [
-            (b['listing_id'], fuzz.token_set_ratio(a['Product Name'], b['Product Name']))
+            (b['listing_id'], fuzz.token_set_ratio(a['Product Name'], b['Product Name']),
+             len(tokenize(a['Product Name']) ^ tokenize(b['Product Name'])))
             for b in rowsB
             if not isDisqualified(a['Product Name'], b['Product Name'])
         ]
         if candidates:
-            best[a['listing_id']] = max(candidates, key=lambda c: c[1])
+            bId, score, _ = max(candidates, key=lambda c: (c[1], -c[2]))
+            best[a['listing_id']] = (bId, score)
     return best
 
 
