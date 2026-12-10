@@ -196,14 +196,22 @@ def loadProductEmbeddings():
     # - the app never generates product embeddings itself, only the query's.
     client = MongoClient(config.mongo_cnx_string)
     collection = client[MONGODB_NAME][MONGODB_EMBEDDINGS_COLLECTION]
-    docs = list(collection.find({}, {'_id': 0, 'product_id': 1, 'embedding': 1}))
-    productIds = [d['product_id'] for d in docs]
-    # float32 instead of numpy's float64 default - half the memory for the
-    # same cosine-similarity ranking quality, which matters on Render's
-    # 512MB limit now that this matrix is held in memory for the full cache TTL.
-    embeddings = (np.array([d['embedding'] for d in docs], dtype=np.float32)
-                  if docs else np.empty((0, EMBEDDING_DIMENSIONS), dtype=np.float32))
-    return productIds, embeddings
+
+    # Streamed straight into a preallocated array instead of list(collection.find(...))
+    # - that materializes every document's embedding as a list of 256 boxed Python
+    # floats *all at once* (~30k products * 256 floats * 32 bytes/boxed-float is a
+    # ~250MB spike on top of the final array itself) before it can even be converted
+    # to numpy, which was blowing Render's 512MB limit. This way only one product's
+    # embedding is ever boxed at a time.
+    count = collection.estimated_document_count()
+    productIds = [None] * count
+    embeddings = np.empty((count, EMBEDDING_DIMENSIONS), dtype=np.float32)
+    n = 0
+    for doc in collection.find({}, {'_id': 0, 'product_id': 1, 'embedding': 1}):
+        productIds[n] = doc['product_id']
+        embeddings[n] = doc['embedding']
+        n += 1
+    return productIds[:n], embeddings[:n]
 
 
 @st.cache_data(ttl=3600)

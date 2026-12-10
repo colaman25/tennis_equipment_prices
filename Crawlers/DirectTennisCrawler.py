@@ -26,6 +26,10 @@ MONGODB_NAME = 'tennis_prod'
 MONGODB_COLLECTION = 'tennisprod'
 SOURCE = 'Direct Tennis UK'
 
+REQUEST_HEADERS = {
+    'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0 Safari/537.36'
+}
+
 # A crawl that returns far fewer products than usual almost always means the
 # site changed and a selector silently stopped matching, not that inventory
 # actually dropped - fail loudly instead of quietly writing a near-empty
@@ -62,6 +66,32 @@ def stripBrand(productName, brand):
     if productName.lower().startswith(brand.lower() + ' '):
         return productName[len(brand):].strip()
     return productName
+
+
+def fetchSingleUnitPrice(productUrl):
+    # The category grid only ever renders "From £X" for a product on a "buy
+    # more, get a discounted price" quantity plan - X is the lowest per-unit
+    # price across its bands (i.e. the bulk-buy price), not what one racket
+    # costs, which understates it next to sources that only sell single units.
+    # The grid's own markup never exposes the qty-1 price as a separate
+    # element (it only exists pre-rendered into a hover popover's HTML-escaped
+    # data-content attribute) - simpler and more robust to just re-fetch the
+    # product's own detail page, which renders the same quantity/price table
+    # as plain visible table rows, with "1" as the literal quantity-column
+    # text for the single-unit row.
+    try:
+        response = requests.get(productUrl, headers=REQUEST_HEADERS, timeout=30)
+        response.raise_for_status()
+    except requests.exceptions.RequestException as e:
+        print(f"  couldn't fetch single-unit price from {productUrl} ({type(e).__name__}), keeping listing-page price")
+        return None
+
+    soup = BeautifulSoup(response.text, 'html.parser')
+    for row in soup.select('div.price-bands table tr'):
+        cells = row.find_all('td')
+        if len(cells) >= 3 and cells[0].get_text(strip=True) == '1':
+            return cells[2].get_text(strip=True).replace(' ', '')
+    return None
 
 
 class AtlasClient ():
@@ -182,12 +212,20 @@ def runCrawler():
                     old_price_tag = row.select_one('span.old-price')
                     url_tag = row.select_one('a.product-name')
 
+                    price = price_tag.get_text(strip=True) if price_tag else ''
+                    product_url = urljoin(driver.current_url, url_tag['href']) if url_tag and url_tag.has_attr('href') else ''
+
+                    if price.startswith('From') and product_url:
+                        singleUnitPrice = fetchSingleUnitPrice(product_url)
+                        if singleUnitPrice:
+                            price = singleUnitPrice
+
                     product_names.append(name_tag.get_text(strip=True) if name_tag else '')
-                    product_prices.append(price_tag.get_text(strip=True) if price_tag else '')
+                    product_prices.append(price)
                     old_prices.append(old_price_tag.get_text(strip=True) if old_price_tag else '')
                     product_category.append(prodcat)
                     time_added.append(scrapetime)
-                    product_urls.append(urljoin(driver.current_url, url_tag['href']) if url_tag and url_tag.has_attr('href') else '')
+                    product_urls.append(product_url)
 
                 try:
                     next_button = driver.find_element(By.ID, 'btnNextTop')
