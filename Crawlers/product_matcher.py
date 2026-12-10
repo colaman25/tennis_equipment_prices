@@ -12,6 +12,26 @@ from data import loadLatestListings
 MONGODB_NAME = 'tennis_prod'
 MONGODB_MAPPING_COLLECTION = 'product_mapping'
 
+# Direct Tennis's own URL slugs end in a short internal reference code (e.g.
+# ".../adidas-adizero-ubersonic-5-mens-tennis-shoes-footwear-...-4D381") that
+# stays the same across every menu path the same product happens to be
+# reachable from (its main category, its court-type filter, its brand filter,
+# ...) - confirmed live against production data: ~96% of Direct Tennis's
+# listings share their code with at least one sibling listing under a
+# *different* Product URL for the exact same product, no false collisions
+# found across ~5,200 shared codes. listing_id is keyed off (Source, Product
+# URL) though, so each menu path mints its own listing - and since
+# findClusters below only ever compares listings *across* different sources,
+# these same-source duplicates are never even considered for matching there.
+# Pre-merging them by this code before the cross-source pass fixes that.
+DIRECT_TENNIS_SOURCE = 'Direct Tennis UK'
+DIRECT_TENNIS_SKU_PATTERN = re.compile(r'-([0-9A-Za-z]{2,6})$')
+
+
+def directTennisSku(productUrl):
+    match = DIRECT_TENNIS_SKU_PATTERN.search(productUrl)
+    return match.group(1) if match else None
+
 # rapidfuzz score is 0-100.
 SIMILARITY_THRESHOLD = 85
 
@@ -148,6 +168,19 @@ def bestMatchesBetween(rowsA, rowsB):
 
 def findClusters(df):
     uf = UnionFind(df['listing_id'].tolist())
+
+    # Direct Tennis-only pre-merge - see DIRECT_TENNIS_SKU_PATTERN above. Brand
+    # is required (not category) since some of these duplicate URLs come from
+    # a stale pre-breadcrumb-validation crawl with no category recorded at all,
+    # and that shouldn't stop them joining their sibling listings' cluster.
+    directTennis = df[df['Source'] == DIRECT_TENNIS_SOURCE].copy()
+    directTennis = directTennis[directTennis['Brand'].fillna('') != '']
+    directTennis['sku'] = directTennis['Product URL'].apply(directTennisSku)
+    directTennis = directTennis[directTennis['sku'].notna()]
+    for _, group in directTennis.groupby(['Brand', 'sku']):
+        ids = group['listing_id'].tolist()
+        for listing_id in ids[1:]:
+            uf.union(ids[0], listing_id)
 
     # Plain "above threshold, then transitively merge" chains false positives
     # together through generic shared words (e.g. a giant "Babolat Tennis
