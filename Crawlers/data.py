@@ -90,6 +90,10 @@ def loadProductMapping():
 
 
 def _addDerivedColumns(df):
+    # Older Direct Tennis crawls stored "From £X" (the lowest quantity-band
+    # price) as the price text - strip the prefix so every price displays as
+    # just the currency amount, including rows already in Mongo history.
+    df['Product Price'] = df['Product Price'].str.replace(r'^\s*From\s*', '', regex=True)
     df['Price (numeric)'] = df['Product Price'].apply(parsePrice)
     df['Brand'] = df['Brand'].apply(normalizeBrand)
     df['Time Added'] = pd.to_datetime(df['Time Added'])
@@ -209,7 +213,11 @@ def loadProductEmbeddings():
     n = 0
     for doc in collection.find({}, {'_id': 0, 'product_id': 1, 'embedding': 1}):
         productIds[n] = doc['product_id']
-        embeddings[n] = doc['embedding']
+        # Stored as raw float32 bytes (1KB/product vs ~3.3KB as a BSON double
+        # array); the list branch only covers docs not yet migrated by
+        # migrate_embeddings_to_binary.py and can go once that has been run.
+        stored = doc['embedding']
+        embeddings[n] = np.frombuffer(stored, dtype=np.float32) if isinstance(stored, bytes) else stored
         n += 1
     return productIds[:n], embeddings[:n]
 

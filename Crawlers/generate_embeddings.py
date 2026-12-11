@@ -1,3 +1,5 @@
+import numpy as np
+from bson.binary import Binary
 from pymongo import MongoClient, UpdateOne
 
 import config
@@ -24,6 +26,13 @@ def run():
     existing = {doc['product_id']: doc['text']
                 for doc in collection.find({}, {'_id': 0, 'product_id': 1, 'text': 1})}
 
+    # product_ids that no longer exist (e.g. merged away by product_matcher.py)
+    # would otherwise stay in Mongo and in the app's in-memory matrix forever.
+    staleIds = list(set(existing) - set(products['product_id']))
+    if staleIds and len(products):
+        deleted = collection.delete_many({'product_id': {'$in': staleIds}}).deleted_count
+        print(f'pruned {deleted} embeddings for product_ids that no longer exist')
+
     toEmbed = []
     for _, row in products.iterrows():
         text = buildEmbeddingText(row)
@@ -47,7 +56,8 @@ def run():
         operations = [
             UpdateOne(
                 {'product_id': productId},
-                {'$set': {'product_id': productId, 'text': text, 'embedding': embedding.tolist()}},
+                {'$set': {'product_id': productId, 'text': text,
+                          'embedding': Binary(embedding.astype(np.float32).tobytes())}},
                 upsert=True,
             )
             for (productId, text), embedding in zip(chunk, embeddings)
