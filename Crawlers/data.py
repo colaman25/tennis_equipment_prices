@@ -14,6 +14,12 @@ MONGODB_COLLECTION = 'tennisprod'
 MONGODB_MAPPING_COLLECTION = 'product_mapping'
 MONGODB_EMBEDDINGS_COLLECTION = 'product_embeddings'
 
+# A listing counts as live if it was seen within this many days of its own
+# source's most recent crawl (not "today" - sources aren't crawled on a shared
+# schedule). Two weekly crawls of grace, so one partial crawl can't hide
+# products that are still on sale.
+LIVE_WITHIN_DAYS = 14
+
 # voyage-4-lite specifically - confirmed via live testing to perform as well
 # or better than the other candidates tried (voyage-3.5-lite, voyage-4-large)
 # on this catalog, and free where voyage-3.5-lite is not. Query embeddings and
@@ -29,6 +35,21 @@ def parsePrice(value):
         return None
     match = re.search(r'[\d.]+', value.replace(',', ''))
     return float(match.group()) if match else None
+
+
+def previousRunCount(source, prodcat):
+    # How many listings the previous crawl captured for this source + category
+    # (every row of one category run shares a single Time Added), so a crawler
+    # can compare its new count against it before inserting. Only valid for
+    # sources that stamp one Time Added per category run - not Direct Tennis,
+    # which stamps one per menu item.
+    collection = MongoClient(config.mongo_cnx_string)[MONGODB_NAME][MONGODB_COLLECTION]
+    latest = collection.find_one({'Source': source, 'Product Cat': prodcat}, {'Time Added': 1},
+                                 sort=[('Time Added', -1)])
+    if not latest:
+        return 0
+    return collection.count_documents({'Source': source, 'Product Cat': prodcat,
+                                       'Time Added': latest['Time Added']})
 
 
 def makeListingId(source, productUrl):
@@ -89,6 +110,17 @@ def loadProductMapping():
             for doc in collection.find({}, {'_id': 0, 'listing_id': 1, 'product_id': 1})}
 
 
+@st.cache_data(ttl=3600)
+def loadSourceLastCrawled():
+    # Most recent crawl timestamp per source, computed server-side - cheap
+    # enough to use from the Product Detail page, which deliberately avoids
+    # loading the full listings table.
+    client = MongoClient(config.mongo_cnx_string)
+    collection = client[MONGODB_NAME][MONGODB_COLLECTION]
+    pipeline = [{'$group': {'_id': '$Source', 'last': {'$max': '$Time Added'}}}]
+    return {doc['_id']: pd.Timestamp(doc['last']) for doc in collection.aggregate(pipeline)}
+
+
 def _addDerivedColumns(df):
     # Older Direct Tennis crawls stored "From £X" (the lowest quantity-band
     # price) as the price text - strip the prefix so every price displays as
@@ -97,6 +129,11 @@ def _addDerivedColumns(df):
     df['Price (numeric)'] = df['Product Price'].apply(parsePrice)
     df['Brand'] = df['Brand'].apply(normalizeBrand)
     df['Time Added'] = pd.to_datetime(df['Time Added'])
+    # Only meaningful on a listing's *latest* row (older history rows are
+    # naturally "behind" their source's latest crawl) - callers that care
+    # (loadProducts, the Product Detail page) look at latest rows only.
+    lastCrawled = df['Source'].map(loadSourceLastCrawled())
+    df['Is Live'] = (lastCrawled - df['Time Added']).dt.days < LIVE_WITHIN_DAYS
     # Vectorized equivalent of makeListingId(Source, Product URL) applied to
     # every row - df.apply(..., axis=1) would rebuild a full row object for
     # each of the ~26k+ rows just to read two columns out of it, which is the
@@ -167,8 +204,11 @@ def loadProductHistory(product_id):
 
 @st.cache_data(ttl=3600)
 def loadProducts():
+    # Only live listings - one no longer on its retailer's site would show up
+    # here with a dead link and a stale price. A product stays visible as long
+    # as any one of its listings is live.
     df = loadLatestListings()
-    df = df.sort_values('Time Added').drop_duplicates(subset=['product_id'], keep='last')
+    df = df[df['Is Live']].sort_values('Time Added').drop_duplicates(subset=['product_id'], keep='last')
     return df
 
 

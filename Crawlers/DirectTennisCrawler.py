@@ -150,9 +150,35 @@ def safeGet(driver, url, maxRetries=3, retryDelay=5):
             time.sleep(retryDelay)
 
 
+def goToNextPage(driver, maxRetries=3, retryDelay=3):
+    # On the last page the Next button is gone from the DOM entirely (confirmed
+    # live), so "no button" is the real end of the list. A button that's present
+    # but fails to click is a genuine failure - treating that as "end of list"
+    # too silently truncated categories mid-way and left their remaining
+    # listings looking stale.
+    for attempt in range(maxRetries):
+        buttons = driver.find_elements(By.ID, 'btnNextTop')
+        if not buttons:
+            return False
+        try:
+            buttons[0].click()
+            time.sleep(3)
+            return True
+        except WebDriverException as e:
+            if attempt == maxRetries - 1:
+                raise
+            print(f"  next-page click failed ({type(e).__name__}), retrying ({attempt + 1}/{maxRetries})...")
+            time.sleep(retryDelay)
+
+
 def runCrawler():
     driver = createDriver()
     safeGet(driver, "https://www.directtennis.co.uk/tennis-rackets")
+
+    # Anything that left a category incomplete or skipped entirely - the run
+    # still saves what it did get, but then fails loudly at the end so it
+    # surfaces as a GitHub Actions failure instead of quietly leaving gaps.
+    problems = []
 
     df = pd.DataFrame(columns=['Product Name', 'Product Price', 'Old Price', 'Product Cat', 'Time Added', 'Source', 'Product URL', 'Brand'])
     menuitem = driver.find_elements(By.XPATH, '//a[@class="menu-item-title"]')
@@ -228,10 +254,13 @@ def runCrawler():
                     product_urls.append(product_url)
 
                 try:
-                    next_button = driver.find_element(By.ID, 'btnNextTop')
-                    next_button.click()
-                    time.sleep(3)
-                except:
+                    if not goToNextPage(driver):
+                        break
+                except WebDriverException as e:
+                    # Keep the pages already scraped (they're valid) but flag
+                    # the category as incomplete.
+                    print(f"  pagination failed on item {b + 1} ({type(e).__name__}), keeping pages scraped so far")
+                    problems.append(f"item {b + 1} ({prodcat}): pagination stopped early")
                     break
 
             product_brands = [guessBrand(name) for name in product_names]
@@ -260,6 +289,7 @@ def runCrawler():
             # pick back up from the next menu item rather than losing the rest
             # of the run.
             print(f"  browser session died on item {b + 1} - restarting driver...")
+            problems.append(f"item {b + 1}: browser session died, its products were not saved")
             try:
                 driver.quit()
             except Exception:
@@ -272,6 +302,7 @@ def runCrawler():
             # safeGet's retries didn't cover, ...) - skip this one menu item
             # rather than losing every other category's data for it.
             print(f"  item {b + 1} failed ({type(e).__name__}: {e}), skipping...")
+            problems.append(f"item {b + 1}: {type(e).__name__}: {e}")
 
     driver.quit()
     df.to_csv('../data/direct_tennis_products.csv', index=False)
@@ -281,6 +312,9 @@ def runCrawler():
             f'{SOURCE}: only {len(df)} products scraped in total, expected at '
             f'least {MIN_PRODUCTS_THRESHOLD} - likely a broken selector, not a real inventory drop.'
         )
+
+    if problems:
+        raise RuntimeError(f'{SOURCE}: crawl finished with gaps - ' + '; '.join(problems))
 
 
 if __name__ == '__main__':

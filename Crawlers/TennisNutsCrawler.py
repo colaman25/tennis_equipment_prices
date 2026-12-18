@@ -44,6 +44,20 @@ CATEGORIES = {
     'Tennis Shoes': [
         'https://www.tennisnuts.com/shop/tennis/shoes-socks.html',
     ],
+    # Labels match Direct Tennis's, since the matcher only compares within a Product Cat.
+    'Tennis Balls': [
+        'https://www.tennisnuts.com/shop/tennis/tennis-balls.html',
+    ],
+    'Bags': [
+        'https://www.tennisnuts.com/shop/tennis/bags.html',
+    ],
+    'Strings': [
+        'https://www.tennisnuts.com/shop/tennis/strings-stringing-machines.html',
+    ],
+    'Accessories': [
+        'https://www.tennisnuts.com/shop/tennis/tennis-grips.html',
+        'https://www.tennisnuts.com/shop/tennis/court-equipment-and-accessories.html',
+    ],
 }
 
 

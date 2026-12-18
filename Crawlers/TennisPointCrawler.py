@@ -47,6 +47,15 @@ CATEGORIES = {
     'Tennis Rackets': 'tennis-rackets',
     'Tennis Clothing': 'tennis-clothing',
     'Tennis Shoes': 'tennis-shoes',
+    # Category names below match the labels Direct Tennis already uses, since
+    # the product matcher only compares listings within the same Product Cat.
+    'Tennis Balls': 'tennis-balls',
+    'Strings': 'tennis-strings',
+    'Bags': 'tennis-bags',
+    'Accessories': 'accessories',
+    'Padel Rackets': 'padel-padel-racket-en',
+    'Padel Shoes': 'padel-padel-shoes',
+    'Padel Bags': 'padel-padel-bags',
 }
 
 

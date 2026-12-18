@@ -53,10 +53,19 @@ st.page_link("app.py", label="← Back to product list")
 st.title(latest['Product Name'])
 st.caption(f"{latest['Brand']} · {latest['Product Cat']}")
 
-st.write("Available at:")
-sourceCols = st.columns(len(perSource))
-for col, (_, row) in zip(sourceCols, perSource.iterrows()):
-    col.link_button(f"{row['Source']} - {row['Product Price']}", row['Product URL'])
+# Only sources still listing the product get a buy link; the rest are dead
+# links. Price history below keeps all sources.
+liveSources = perSource[perSource['Is Live']]
+if liveSources.empty:
+    st.warning(
+        "This product is no longer listed by any retailer we track. "
+        f"Last seen {perSource['Time Added'].max():%d %b %Y}. Price history is kept below."
+    )
+else:
+    st.write("Available at:")
+    sourceCols = st.columns(len(liveSources))
+    for col, (_, row) in zip(sourceCols, liveSources.iterrows()):
+        col.link_button(f"{row['Source']} - {row['Product Price']}", row['Product URL'])
 
 cutoff = pd.Timestamp.now() - pd.Timedelta(days=365)
 last_52w = history[history['Time Added'] >= cutoff]

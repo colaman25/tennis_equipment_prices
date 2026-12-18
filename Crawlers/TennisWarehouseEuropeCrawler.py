@@ -10,7 +10,7 @@ from selenium.webdriver.support.ui import Select
 from selenium.common.exceptions import InvalidSessionIdException, TimeoutException, WebDriverException
 
 import config
-from data import makeListingId
+from data import makeListingId, previousRunCount
 
 from pymongo import MongoClient
 
@@ -88,6 +88,16 @@ BRAND_JUNK_MARKERS = ['Hardgoods', 'Running', 'Footwear', 'Accessories', 'Access
 
 PRODUCT_LOAD_TIMEOUT = 15
 PRODUCT_LOAD_POLL_INTERVAL = 0.5
+
+# Every brand page in CATEGORIES normally has products, so a page that renders
+# zero cards means it failed to load (confirmed in production data: whole brand
+# pages and the entire Tennis Shoes category silently came back empty for weeks
+# at a time, with the run still reporting success).
+MAX_PAGE_ATTEMPTS = 3
+
+# A category whose product count falls below this fraction of the previous run's
+# count is treated as a partial crawl, not a real inventory change.
+MIN_PREVIOUS_RUN_RATIO = 0.7
 
 # A crawl that returns far fewer products than usual almost always means the
 # site changed and a selector silently stopped matching, not that inventory
@@ -215,11 +225,18 @@ def scrapeBrandPage(driver, path, prodcat, scrapetime):
     product_urls = []
     product_brands = []
 
-    safeGet(driver, BASE_URL + path)
-    waitForProductsToLoad(driver)
+    for attempt in range(MAX_PAGE_ATTEMPTS):
+        safeGet(driver, BASE_URL + path)
+        waitForProductsToLoad(driver)
 
-    soup = BeautifulSoup(driver.page_source, 'html.parser')
-    cards = soup.select('.cattable-wrap-cell')
+        soup = BeautifulSoup(driver.page_source, 'html.parser')
+        cards = soup.select('.cattable-wrap-cell')
+        if cards:
+            break
+        print(f"  {path} rendered no products, retrying ({attempt + 1}/{MAX_PAGE_ATTEMPTS})...")
+        time.sleep(5)
+    else:
+        raise RuntimeError(f'{path} rendered no products after {MAX_PAGE_ATTEMPTS} attempts')
 
     for card in cards:
         name_tag = card.select_one('.cattable-wrap-cell-info-name')
@@ -289,6 +306,12 @@ def startSession():
 def runCrawler():
     driver = startSession()
 
+    # Brand pages that never loaded and categories that came back far smaller
+    # than last run - the run still saves what it did get, then fails loudly at
+    # the end so it surfaces as a GitHub Actions failure instead of quietly
+    # leaving gaps.
+    problems = []
+
     df = pd.DataFrame(columns=['Product Name', 'Product Price', 'Old Price', 'Product Cat', 'Time Added', 'Source', 'Product URL', 'Brand'])
     atlas_client = AtlasClient(MONGOCNX, MONGODB_NAME)
 
@@ -303,36 +326,52 @@ def runCrawler():
         product_urls = []
         product_brands = []
 
-        for path in paths:
-            try:
-                names, prices, olds, cats, times, purls, brands = scrapeBrandPage(driver, path, prodcat, scrapetime)
-            except InvalidSessionIdException:
-                # The browser session itself died (e.g. Chrome crashed) -
-                # retrying on the same dead session can't work, so recreate
-                # it entirely and pick back up from the next brand page
-                # rather than losing the rest of the run.
-                print(f"  browser session died on {path} - restarting driver...")
+        # Failed pages get one more full pass after the rest of the category
+        # (a fresh moment is often enough for a flaky page), then whatever's
+        # still failing is recorded as a problem.
+        pending = list(paths)
+        for passNumber in range(2):
+            failed = []
+            for path in pending:
                 try:
-                    driver.quit()
-                except Exception:
-                    pass
-                driver = startSession()
-                continue
-            except Exception as e:
-                # Anything else (a selector that didn't match, a one-off
-                # timeout safeGet's retries didn't cover, ...) - skip this one
-                # brand page rather than losing every other page's data for it.
-                print(f"  {path} failed ({type(e).__name__}: {e}), skipping...")
-                continue
+                    names, prices, olds, cats, times, purls, brands = scrapeBrandPage(driver, path, prodcat, scrapetime)
+                except InvalidSessionIdException:
+                    # The browser session itself died (e.g. Chrome crashed) -
+                    # retrying on the same dead session can't work, so recreate
+                    # it entirely and pick back up from the next brand page
+                    # rather than losing the rest of the run.
+                    print(f"  browser session died on {path} - restarting driver...")
+                    try:
+                        driver.quit()
+                    except Exception:
+                        pass
+                    driver = startSession()
+                    failed.append(path)
+                    continue
+                except Exception as e:
+                    # Anything else (a selector that didn't match, a one-off
+                    # timeout safeGet's retries didn't cover, ...) - skip this one
+                    # brand page rather than losing every other page's data for it.
+                    print(f"  {path} failed ({type(e).__name__}: {e}), skipping...")
+                    failed.append(path)
+                    continue
 
-            product_names.extend(names)
-            product_prices.extend(prices)
-            old_prices.extend(olds)
-            product_category.extend(cats)
-            time_added.extend(times)
-            product_urls.extend(purls)
-            product_brands.extend(brands)
-            time.sleep(1)
+                product_names.extend(names)
+                product_prices.extend(prices)
+                old_prices.extend(olds)
+                product_category.extend(cats)
+                time_added.extend(times)
+                product_urls.extend(purls)
+                product_brands.extend(brands)
+                time.sleep(1)
+
+            pending = failed
+            if not pending:
+                break
+            if passNumber == 0:
+                print(f"  retrying {len(pending)} failed {prodcat} page(s)...")
+
+        problems.extend(f'{prodcat}: {path} never loaded' for path in pending)
 
         dict = {'Product Name': product_names, 'Product Price': product_prices, 'Old Price': old_prices,
                 'Product Cat': product_category, 'Time Added': time_added, 'Product URL': product_urls,
@@ -341,6 +380,13 @@ def runCrawler():
         df1['Source'] = SOURCE
         df1['listing_id'] = df1['Product URL'].apply(lambda url: makeListingId(SOURCE, url))
         data_dict = df1.to_dict(orient="records")
+
+        # Checked before inserting, since previousRunCount reads the latest run
+        # already in Mongo. What was scraped is still saved either way - the
+        # rows are valid, a short category just means some listings weren't seen.
+        previous = previousRunCount(SOURCE, prodcat)
+        if previous and len(df1) < previous * MIN_PREVIOUS_RUN_RATIO:
+            problems.append(f'{prodcat}: only {len(df1)} products vs {previous} in the previous run')
 
         if data_dict:
             atlas_client.insert(MONGODB_COLLECTION, data_dict)
@@ -359,6 +405,9 @@ def runCrawler():
             f'{SOURCE}: only {len(df)} products scraped in total, expected at '
             f'least {MIN_PRODUCTS_THRESHOLD} - likely a broken selector, not a real inventory drop.'
         )
+
+    if problems:
+        raise RuntimeError(f'{SOURCE}: crawl finished with gaps - ' + '; '.join(problems))
 
 
 if __name__ == '__main__':
